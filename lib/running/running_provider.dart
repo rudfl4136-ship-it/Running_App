@@ -11,6 +11,7 @@ import 'dart:math';
 import '../models/course.dart';
 import '../models/course_turn.dart';
 import '../utils/course_metrics.dart';
+import 'package:flutter_compass/flutter_compass.dart';
 
 /* ============================================================
    🏃 러닝 상태 enum
@@ -73,9 +74,14 @@ class RunningProvider extends ChangeNotifier {
   StreamSubscription<Position>? _positionSub;
 
   // 자동 일시정지 관련
-  Position? _lastPosition;
+  //Geolocator의 제공 클래스 Position
+  Position? _lastPosition; // 마지막 위치 저장(private)
   Timer? _gpsSilenceWatcher;
   DateTime? _lastPositionTime;
+
+  //  gps가 튈경우나 정지해있는 상태여도 거리가 올라갈걸 막기위한 변수
+  double _pendingDistance = 0; // 🔥 작은 이동 임시 저장
+  bool _gpsWeak = false; // 실내/터널 상태
 
   // 🔁 Track (repeat) mode
   int _currentLap = 1;
@@ -116,6 +122,31 @@ class RunningProvider extends ChangeNotifier {
   HudNavState? _lastSpokenHudState;
   TurnAnnounceStage? _lastSpokenTurnStage;
 
+  // =======================
+  // 🧭 사용자 방향 엔진
+  // =======================
+
+  // 센서 기반 heading (1순위)
+  double? _sensorHeading;
+
+  // GPS 이동 기반 heading (fallback, 2순위)
+  double? _lastMovementBearing;
+
+  double? get userHeading {
+    // 1️⃣ 센서 기반 heading (최우선)
+    if (_sensorHeading != null) {
+      return _sensorHeading;
+    }
+
+    // 2️⃣ 이동 기반 fallback
+    if (_lastMovementBearing != null) {
+      return _lastMovementBearing;
+    }
+
+    // 3️⃣ 둘 다 없으면 방향 없음
+    return null;
+  }
+
   /* ---------- 데이터 ---------- */
 
   final List<LatLngPoint> _route = [];
@@ -141,10 +172,10 @@ class RunningProvider extends ChangeNotifier {
   //  오프코스 화살표 회전 (radians)
   //  ============================================================
   double? get offCourseArrowRotationRad {
-    //  🔥 오프코스 복귀 방향 사용
-    if (_userBearing == null || offCourseRecoveryBearing == null) return null;
+    final uh = userHeading;
+    if (uh == null || offCourseRecoveryBearing == null) return null;
 
-    double diff = offCourseRecoveryBearing! - _userBearing!;
+    double diff = offCourseRecoveryBearing! - uh;
 
     // -180 ~ 180 정규화
     if (diff > 180) diff -= 360;
@@ -177,14 +208,20 @@ class RunningProvider extends ChangeNotifier {
 
     return HudNavState.inactive;
   }
+
   /* ============================================================
      권한 체크
      ============================================================ */
-
   Future<bool> _checkPermission() async {
+    //  위치 서비스 활성화 여부
     final serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) return false;
-
+    //  권한 상태 확인
+    //perm 값들
+    //denied → 거부됨 (다시 요청 가능)
+    //deniedForever → 영구 거부 ❌
+    //whileInUse → 앱 사용 중 허용
+    //always → 항상 허용
     LocationPermission perm = await Geolocator.checkPermission();
     if (perm == LocationPermission.denied) {
       perm = await Geolocator.requestPermission();
@@ -197,18 +234,23 @@ class RunningProvider extends ChangeNotifier {
   /* ============================================================
      러닝 시작
      ============================================================ */
-
+  //Future로 비동기 처리
   Future<void> start() async {
     //  이미 러닝 중이면 무시
+    //RunningStatus.idle 러닝전 상태에서만 시작 가능
     if (_status != RunningStatus.idle) return;
 
+    //ture 권한 체크
+    //false 권한 없음 → 시작 중단
     final ok = await _checkPermission();
     if (!ok) return;
-
+    //  초기화
     _lastPosition = null;
     _lastPositionTime = DateTime.now(); // 🔥 중요
 
+    // 자동 일시정지 플래그 초기화
     _autoPaused = false;
+    // 러닝중으로 상태 변경
     _status = RunningStatus.running;
     notifyListeners();
 
@@ -318,6 +360,35 @@ class RunningProvider extends ChangeNotifier {
     }
   }
 
+  StreamSubscription? _compassSub;
+
+  void startCompass() {
+    _compassSub = FlutterCompass.events?.listen((event) {
+      if (event.heading == null) return;
+
+      final newHeading = event.heading!;
+
+      if (_sensorHeading == null) {
+        _sensorHeading = newHeading;
+      } else {
+        _sensorHeading = _smoothHeading(_sensorHeading!, newHeading, 0.2);
+      }
+
+      notifyListeners(); // 🔥 HUD 즉시 반응
+    });
+  }
+
+  void stopCompass() {
+    _compassSub?.cancel();
+  }
+
+  double _smoothHeading(double prev, double next, double alpha) {
+    double diff = next - prev;
+    if (diff > 180) diff -= 360;
+    if (diff < -180) diff += 360;
+    return (prev + diff * alpha + 360) % 360;
+  }
+
   /* ============================================================
     GPS 위치 처리
     ============================================================ */
@@ -326,25 +397,57 @@ class RunningProvider extends ChangeNotifier {
     // ⛔ 러닝 중이 아닐 때는 무시
     if (_status != RunningStatus.running) return;
 
-    _lastPositionTime = DateTime.now();
+    // 위치 수신 시간 갱신
+    final now = DateTime.now();
+    // 마지막 수신 시간과 현재시간의 차이
+    final timeDiffSec =
+        _lastPositionTime == null
+            ? 1
+            : now.difference(_lastPositionTime!).inSeconds;
+    // 마지막 수신 시간 갱신
+    _lastPositionTime = now;
 
-    // 최초 위치
+    // 🔥 1️⃣ 정확도 필터
+    if (pos.accuracy > 20) {
+      //  GPS 신호 약함
+      _gpsWeak = true;
+      _lastPosition = pos;
+      _pendingDistance = 0;
+      return;
+    } else {
+      _gpsWeak = false;
+    }
+
+    // 🔥 2️⃣ 위치 업데이트 간격 필터
+    // 8초 이상 간격 → 터널 or GPS 재연결 가능성
+    if (timeDiffSec > 8) {
+      // 터널 or GPS 재연결 가능성
+      _gpsWeak = true;
+
+      _lastPosition = pos;
+      _pendingDistance = 0;
+      return;
+    }
+    // 쓰레기 데이터 필터링 통과 → 정상 위치 처리
+    // 1,2 필터 통과 후 위치 처리
+    // 최초 위치 처리
     if (_lastPosition == null) {
       _lastPosition = pos;
       return;
     }
 
-    // 🔄 정상 이동 → 기존 로직 계속
-    _lastPosition = pos;
-
+    // position → LatLngPoint 변환
+    // position으로 만들어진 위치데이터를 의존성 없는 LatLngPoint로 변환
     final newPoint = LatLngPoint(
       lat: pos.latitude,
       lng: pos.longitude,
       altitude: pos.altitude,
     );
 
+    // 기존 위치(_route.last)와 비교
     if (_route.isNotEmpty) {
       final last = _route.last;
+      // 두 지점 간 거리 계산
       final segment = Geolocator.distanceBetween(
         last.lat,
         last.lng,
@@ -352,7 +455,32 @@ class RunningProvider extends ChangeNotifier {
         newPoint.lng,
       );
 
-      _distanceMeters += segment;
+      // 🔥 3️⃣ 거리 필터
+      if (segment < 1) {
+        // 1m 미만 → GPS 흔들림
+        _lastPosition = pos; // 기준은 갱신
+        return;
+      }
+
+      if (segment > 50) {
+        // 순간이동급 → GPS 오류
+        _lastPosition = pos;
+        _pendingDistance = 0;
+        return;
+      }
+
+      //_distanceMeters += segment;
+      // 🔥 4️⃣ 작은 이동 누적
+      _pendingDistance += segment;
+
+      // 3m 이상 누적되면 실제 이동으로 인정
+      if (_pendingDistance >= 3) {
+        _distanceMeters += _pendingDistance;
+        _pendingDistance = 0;
+      }
+
+      // 🔄 정상 이동 → 기존 로직 계속
+      _lastPosition = pos;
       final distanceKm = _distanceMeters / 1000;
 
       // 🔥 핵심: 페이스/고도 데이터 포인트 추가
@@ -374,37 +502,65 @@ class RunningProvider extends ChangeNotifier {
     _route.add(newPoint);
 
     // 📐 사용자 진행 방향(bearing) 계산
+    // 기록된 _route가 2개 이상일 때만 계산
     if (_route.length >= 2) {
-      final prev = _route[_route.length - 2];
-      final curr = _route.last;
+      final prev = _route[_route.length - 2]; // 마지막 2개 지점 사용
+      final curr = _route.last; // 마지막 지점
 
-      _userBearing = calculateBearing(prev, curr);
+      //방위각 계산
+      final segment = Geolocator.distanceBetween(
+        prev.lat,
+        prev.lng,
+        curr.lat,
+        curr.lng,
+      );
+
+      // 충분히 이동했을 때만 fallback 갱신
+      if (segment > 3) {
+        _lastMovementBearing = calculateBearing(prev, curr);
+      }
     }
 
     // 🔥 wrongWay 판단
     final distanceToCourse = _distanceToNearestCoursePoint(pos);
 
+    // 선택된 코스가 있고
+    // 현재 달리기한 코스 포인트가 2개 이상이거나
+    // 현재 코스인덱스가 전체 코스인덱스에서 이전일 경우
     if (_currentCourse != null &&
         _route.length >= 2 &&
         _currentCourseIndex < _currentCourse!.route.length - 1) {
-      final userPrev = _route[_route.length - 2];
-      final userCurr = _route.last;
+      final userPrev = _route[_route.length - 2]; // 바로 이전 지점
+      final userCurr = _route.last; // 현재 지점
 
-      final courseA = _currentCourse!.route[_currentCourseIndex];
-      final courseB = _currentCourse!.route[_currentCourseIndex + 1];
+      final courseA = _currentCourse!.route[_currentCourseIndex]; //  현재 코스 지점
+      final courseB =
+          _currentCourse!.route[_currentCourseIndex + 1]; // 다음 코스 지점
 
+      final userDir = _getUserDirectionPoint(seconds: 5);
+      if (userDir == null) return;
+
+      final dot = _calculateDirectionDotProduct(
+        LatLngPoint(lat: 0, lng: 0, altitude: 0),
+        userDir,
+        courseA,
+        courseB,
+      );
+
+      // 사용자 이동 방향과 코스 진행 방향의 내적 계산
+      /*
       final dot = _calculateDirectionDotProduct(
         userPrev,
         userCurr,
         courseA,
         courseB,
       );
-
+      */
       // ---------------------------------------------
       // 1️⃣ wrongWay 진입 판단 (아직 wrongWay가 아닐 때만)
       // ---------------------------------------------
       if (!_isWrongWay &&
-          dot < -0.3 && // 방향이 명확히 반대
+          dot < -0.1 && // 방향이 명확히 반대
           distanceToCourse < 30) {
         // 코스 근처일 때만
         _isWrongWay = true;
@@ -460,6 +616,22 @@ class RunningProvider extends ChangeNotifier {
      내부 헬퍼
      ============================================================ */
 
+  //  사용자 진행 방향 벡터 계산 (seconds 초 전과 현재 위치 차이)
+  // 1초전 위치계산은 너무 민감해서 5초전 위치와 현재 위치 차이로 계산
+  LatLngPoint? _getUserDirectionPoint({int seconds = 5}) {
+    if (_route.length < seconds + 1) return null;
+
+    // seconds 초 전 위치
+    final from = _route[_route.length - 1 - seconds];
+    final to = _route.last;
+
+    return LatLngPoint(
+      lat: to.lat - from.lat,
+      lng: to.lng - from.lng,
+      altitude: 0,
+    );
+  }
+
   //  ============================================================
   //  코스 상에서 가장 가까운 지점까지의 거리 (meters)
   //  ============================================================
@@ -491,6 +663,7 @@ class RunningProvider extends ChangeNotifier {
   }
 
   void _startTimer() {
+    // timer가 이미 있으면 취소
     _timer?.cancel(); // 🔥 핵심
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       _seconds++;
@@ -510,11 +683,13 @@ class RunningProvider extends ChangeNotifier {
   //  위치 스트림 시작
   //  ============================================================
   void _startLocationStream() {
+    // 현재 위치가 바뀔때마다 호출되는 스트림 구독 시작
     _positionSub = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.best,
-        distanceFilter: 3, // 3미터 이상 이동 시에만 업데이트
+        distanceFilter: 0, //   0미터마다 업데이트
       ),
+      //_handleNewPosition 에서 처리
     ).listen(_handleNewPosition);
   }
 
@@ -694,6 +869,9 @@ class RunningProvider extends ChangeNotifier {
     //notifyListeners();
   }
 
+  //  ============================================================
+  //  다음 턴까지의 거리 (meters)
+  //  ============================================================
   double? get hudDistanceToNextTurnM {
     if (_currentCourse == null || _nextTurn == null) return null;
 
@@ -714,16 +892,25 @@ class RunningProvider extends ChangeNotifier {
     return calculateBearing(a, b);
   }
 
+  double? get targetBearing {
+    if (_currentCourse == null) return null;
+
+    final user = _route.last;
+    final target = _currentCourse!.route[_currentCourseIndex + 1];
+
+    return calculateBearing(user, target);
+  }
+
   //  ============================================================
   //  HUD 화살표 회전 (radians)
   //  ============================================================
   double? get hudArrowRotationRad {
-    if (_userBearing == null) return null;
+    final tb = targetBearing;
+    final uh = userHeading;
 
-    final targetBearing = courseBearing;
-    if (targetBearing == null) return null;
+    if (tb == null || uh == null) return null;
 
-    double diff = targetBearing - _userBearing!;
+    double diff = tb - uh;
 
     if (diff > 180) diff -= 360;
     if (diff < -180) diff += 360;
@@ -1045,11 +1232,15 @@ class RunningProvider extends ChangeNotifier {
     }
   }
 
+  //  ============================================================
+  //  코스 상에서 가장 가까운 지점까지의 거리 (meters)
+  //  ============================================================
   double _distanceToNearestCoursePoint(Position pos) {
     if (_currentCourse == null) return double.infinity;
 
     double minDist = double.infinity;
 
+    // 코스의 모든 지점과 현재위치 사이의 거리 계산
     for (final p in _currentCourse!.route) {
       final d = Geolocator.distanceBetween(
         pos.latitude,
@@ -1057,6 +1248,7 @@ class RunningProvider extends ChangeNotifier {
         p.lat,
         p.lng,
       );
+      // 가장 가까운 거리 갱신
       if (d < minDist) minDist = d;
     }
 
@@ -1092,6 +1284,9 @@ class RunningProvider extends ChangeNotifier {
     debugPrint('🔁 코스 복귀 → index=$newIndex');
   }
 
+  //  ============================================================
+  //  사용자 이동 방향과 코스 진행 방향의 내적 계산
+  //  ============================================================
   double _calculateDirectionDotProduct(
     LatLngPoint from,
     LatLngPoint to,
@@ -1116,8 +1311,12 @@ class RunningProvider extends ChangeNotifier {
 
   // 두 지점 간의 방위각 계산 (0~360도)
   double calculateBearing(LatLngPoint from, LatLngPoint to) {
+    // 출발지점과 도착지점의 위도, 경도를 라디안으로 변환
+    // 위도 *라디안( 파이 / 180)
     final lat1 = from.lat * pi / 180;
     final lat2 = to.lat * pi / 180;
+    // 경도 차이 라디안 계산
+    // 출발지점 기준 동쪽 서쪽으로 얼마큼 이동했는지
     final dLon = (to.lng - from.lng) * pi / 180;
 
     final y = sin(dLon) * cos(lat2);

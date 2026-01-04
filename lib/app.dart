@@ -14,6 +14,8 @@ class App extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider(
+      // 🔥 RunningProvider 등록
+      //RunningProvider 인스턴스를 생성하여 하위 위젯 트리에 제공
       create: (_) => RunningProvider(),
       child: const MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -36,9 +38,15 @@ class RunningPage extends StatelessWidget {
 
       /// 🔥 저장 중 여부에 따라 화면 전체 분기
       body: Selector<RunningProvider, bool>(
+        // Selector 위젯의 속성(selector, builder)을 사용하여
+        //  RunningProvider의 isSaving 상태를 감지(selector속성이 builder에 전달됨)
         selector: (_, p) => p.isSaving,
         builder: (_, isSaving, __) {
           if (isSaving) {
+            // const를 쓰는 이유: 빌더 함수가 여러 번 호출될 수 있으므로
+            //  매번 새로운 인스턴스를 생성하지 않도록 하기 위함
+            //  따라서 const를 사용하여 불변 위젯을 생성하면
+            //  성능 최적화에 도움이 됨
             return const Center(child: CircularProgressIndicator());
           }
 

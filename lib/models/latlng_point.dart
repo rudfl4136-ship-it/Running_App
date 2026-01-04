@@ -1,6 +1,6 @@
 class LatLngPoint {
-  final double lat;
-  final double lng;
+  final double lat; // 위도
+  final double lng; // 경도
   final double altitude; // 고도(m)
 
   LatLngPoint({required this.lat, required this.lng, required this.altitude});
